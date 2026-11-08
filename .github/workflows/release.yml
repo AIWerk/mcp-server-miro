@@ -1,0 +1,82 @@
+name: Release tarball
+
+# Runs when a GitHub release is published. It builds and tests the tagged
+# commit, packs it with `npm pack`, and attaches the tarball and its sha256 to
+# the release. That tarball is what the AIWerk hosted bridge installs: the
+# catalog pulls it in with scripts/fetch-private-package.mjs and pins its
+# sha256 in the signed recipe.
+#
+# Nothing is published to npm. npm publishing is not available to this
+# account (passkey 2FA, private repos), and AIWerk is leaving npm
+# (2026-11-08). The workflow needs no secret: GITHUB_TOKEN can write to
+# this repository's own releases.
+#
+# The release tag must match package.json ("v0.2.4" for version 0.2.4).
+#
+# Run by hand (workflow_dispatch) with an existing tag, it builds and packs
+# the same way but attaches nothing: it only prints the sha256, so the build
+# can be checked against an existing release asset without touching it.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and pack (nothing is uploaded)'
+        required: true
+
+permissions:
+  contents: write
+
+# The tag reaches the shell through the environment, never by template
+# interpolation into a script.
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  tarball:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Guard - package and tag
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          case "$NAME" in
+            @aiwerk/*) ;;
+            *) echo "::error::package $NAME is not an @aiwerk package"; exit 1 ;;
+          esac
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::release tag $TAG does not match package.json version $VERSION"
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run build --if-present
+      - run: npm test
+
+      - name: Pack
+        id: pack
+        run: |
+          FILE=$(npm pack --silent | tail -n 1)
+          sha256sum "$FILE" > "$FILE.sha256"
+          cat "$FILE.sha256"
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILE='${{ steps.pack.outputs.file }}'
+          gh release upload "$TAG" "$FILE" "$FILE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
